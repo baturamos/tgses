@@ -337,4 +337,80 @@ async def main() -> None:
 
         try:
             with tempfile.TemporaryDirectory(prefix="tg_voice_") as tmp_dir:
-                tmp
+                tmp_path = Path(tmp_dir)
+                downloaded = await replied.download_media(file=str(tmp_path / "input"))
+                if not downloaded:
+                    await _report_error(event, "Ses dosyası indirilemedi.")
+                    return
+
+                input_file = Path(downloaded)
+                output_file = tmp_path / "voice.ogg"
+
+                await convert_to_ogg_opus(input_file, output_file)
+
+                duration = await _probe_duration(output_file)
+                waveform = await _build_waveform(output_file)
+
+                attributes = [
+                    DocumentAttributeAudio(
+                        duration=duration,
+                        voice=True,
+                        waveform=waveform,
+                    )
+                ]
+
+                await client.send_file(
+                    target_entity,
+                    str(output_file),
+                    voice_note=True,
+                    attributes=attributes,
+                )
+
+            try:
+                await event.delete()
+            except Exception as del_exc:
+                logger.warning("Komut mesajı silinemedi: %s", del_exc)
+
+            logger.info("Sesli mesaj başarıyla gönderildi -> %s", target_arg)
+
+        except FloodWaitError as exc:
+            logger.warning("Telegram FloodWait: %s saniye", exc.seconds)
+            await _report_error(
+                event,
+                f"Telegram hız sınırına takıldı. {exc.seconds} saniye sonra tekrar deneyin.",
+            )
+        except ChatWriteForbiddenError:
+            await _report_error(event, f"`{target_arg}` sohbetine yazma izniniz yok.")
+        except UserIsBlockedError:
+            await _report_error(event, f"`{target_arg}` kullanıcısı sizi engellemiş veya siz engellemişsiniz.")
+        except RuntimeError as exc:
+            logger.error("Dönüştürme hatası: %s", exc)
+            await _report_error(event, str(exc))
+        except Exception as exc:
+            logger.exception("Beklenmeyen hata oluştu.")
+            await _report_error(event, f"Beklenmeyen hata: {exc}")
+
+    await client.connect()
+    if not await client.is_user_authorized():
+        logger.error(
+            "TG_SESSION geçersiz veya oturum süresi dolmuş. "
+            "Lütfen gen_session.py ile yeni bir StringSession üretin."
+        )
+        await client.disconnect()
+        sys.exit(1)
+
+    me = await client.get_me()
+    username = f"@{me.username}" if getattr(me, "username", None) else str(me.id)
+    logger.info("Userbot aktif! Hesap: %s | Komutlar: /voice me, /voice @hedef", username)
+
+    try:
+        await client.run_until_disconnected()
+    finally:
+        await client.disconnect()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Userbot kullanıcı tarafından durduruldu.")
