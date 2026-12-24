@@ -4,7 +4,6 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import logging
 import math
 import os
-import re
 import shutil
 import sys
 import tempfile
@@ -29,17 +28,8 @@ from telethon.tl.types import DocumentAttributeAudio
 API_ID = 38597481
 API_HASH = "0afc16958e2bbbe9ca0eae00fa198b05"
 
-# Türkçe doğal ses seçeneği (Erkek: tr-TR-AhmetNeural | Kadın: tr-TR-EmelNeural)
-TTS_VOICE = os.getenv("TTS_VOICE", "tr-TR-AhmetNeural")
-
-# Ses istendiğini anlayacak anahtar kelimeler
-SES_ISTEK_REGEX = re.compile(
-    r"(sesli\s*çeviri|ses\s*kaydı|ses\s*dosyası|sesli\s*at|sesli\s*anlat|sesle\s*anlat)",
-    re.IGNORECASE,
-)
-
-# Sohbet bazlı son metin hafızası
-son_metin: dict[int, str] = {}
+# Türkçe kadın sesi (edge-tts'teki doğal Türkçe kadın sesi: tr-TR-EmelNeural)
+TTS_VOICE = os.getenv("TTS_VOICE", "tr-TR-EmelNeural")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -311,53 +301,61 @@ async def main() -> None:
         retry_delay=3,
     )
 
-    # 1) OTOMATİK SESLENDİRME (Hem gelen mesajlar hem senin Kayıtlı Mesajlar'a ilettiklerin için)
-    # "sesli çeviri / ses kaydı / ses dosyası" geçtiğinde bir önceki metni seslendirip
-    # her zaman kendi balonunda Kayıtlı Mesajlar ("me") kutuna gönderir.
-    @client.on(events.NewMessage())
-    async def auto_tts_on_request(event: events.NewMessage.Event) -> None:
-        if event.is_channel and not event.is_group:
-            return
+    await client.connect()
+    if not await client.is_user_authorized():
+        logger.error(
+            "TG_SESSION geçersiz veya oturum süresi dolmuş. "
+            "Lütfen gen_session.py ile yeni bir StringSession üretin."
+        )
+        await client.disconnect()
+        sys.exit(1)
+
+    me = await client.get_me()
+    my_id = me.id
+    username = f"@{me.username}" if getattr(me, "username", None) else str(me.id)
+
+    # 1) KAYITLI MESAJLAR OTOMATİK SESLENDİRME:
+    # Kayıtlı Mesajlar'a (Saved Messages) attığın veya ilettiğin HER metni
+    # ekstra komut/kelime yazmana gerek kalmadan otomatik sesli mesaja çevirir.
+    @client.on(events.NewMessage(chats=my_id))
+    async def auto_tts_saved_messages(event: events.NewMessage.Event) -> None:
         metin = (event.raw_text or "").strip()
-        if not metin or metin.startswith("/voice"):
+        if not metin or metin.startswith("/voice") or metin.startswith("❌"):
             return
 
-        if SES_ISTEK_REGEX.search(metin):
-            onceki_metin = son_metin.get(event.chat_id)
-            if not onceki_metin:
-                return
+        # Kendi gönderdiğimiz sesli mesajı tekrar işlememek için medya kontrolü
+        if event.voice:
+            return
 
-            try:
-                with tempfile.TemporaryDirectory(prefix="tg_tts_") as tmp_dir:
-                    tmp_path = Path(tmp_dir)
-                    mp3_file = tmp_path / "tts.mp3"
-                    ogg_file = tmp_path / "voice.ogg"
+        try:
+            with tempfile.TemporaryDirectory(prefix="tg_tts_") as tmp_dir:
+                tmp_path = Path(tmp_dir)
+                mp3_file = tmp_path / "tts.mp3"
+                ogg_file = tmp_path / "voice.ogg"
 
-                    await text_to_mp3(onceki_metin, mp3_file)
-                    await convert_to_ogg_opus(mp3_file, ogg_file)
+                await text_to_mp3(metin, mp3_file)
+                await convert_to_ogg_opus(mp3_file, ogg_file)
 
-                    duration = await _probe_duration(ogg_file)
-                    waveform = await _build_waveform(ogg_file)
+                duration = await _probe_duration(ogg_file)
+                waveform = await _build_waveform(ogg_file)
 
-                    attributes = [
-                        DocumentAttributeAudio(
-                            duration=duration,
-                            voice=True,
-                            waveform=waveform,
-                        )
-                    ]
-
-                    await client.send_file(
-                        "me",
-                        str(ogg_file),
-                        voice_note=True,
-                        attributes=attributes,
+                attributes = [
+                    DocumentAttributeAudio(
+                        duration=duration,
+                        voice=True,
+                        waveform=waveform,
                     )
-                    logger.info("Otomatik sesli mesaj Kayıtlı Mesajlar'a gönderildi.")
-            except Exception as exc:
-                logger.exception("Otomatik TTS hatası: %s", exc)
-        else:
-            son_metin[event.chat_id] = metin
+                ]
+
+                await client.send_file(
+                    "me",
+                    str(ogg_file),
+                    voice_note=True,
+                    attributes=attributes,
+                )
+                logger.info("Kayıtlı Mesajlar metni seslendirildi (%s).", TTS_VOICE)
+        except Exception as exc:
+            logger.exception("Otomatik TTS hatası: %s", exc)
 
     # 2) MANUEL /voice KOMUTU: Yanıtlanan ses/medya dosyasını iletildi etiketi olmadan gönderir.
     @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^/voice(?:\s+(.*))?$"))
@@ -460,18 +458,7 @@ async def main() -> None:
             logger.exception("Beklenmeyen hata oluştu.")
             await _report_error(event, f"Beklenmeyen hata: {exc}")
 
-    await client.connect()
-    if not await client.is_user_authorized():
-        logger.error(
-            "TG_SESSION geçersiz veya oturum süresi dolmuş. "
-            "Lütfen gen_session.py ile yeni bir StringSession üretin."
-        )
-        await client.disconnect()
-        sys.exit(1)
-
-    me = await client.get_me()
-    username = f"@{me.username}" if getattr(me, "username", None) else str(me.id)
-    logger.info("Userbot aktif! Hesap: %s | Komutlar: /voice me, /voice @hedef", username)
+    logger.info("Userbot aktif! Hesap: %s | Ses: %s | Kayıtlı Mesajlar otomatik TTS açık.", username, TTS_VOICE)
 
     try:
         await client.run_until_disconnected()
