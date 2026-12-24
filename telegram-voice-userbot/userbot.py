@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,19 +37,30 @@ API_HASH = "0afc16958e2bbbe9ca0eae00fa198b05"
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "").strip()
 
-# Çeviri için OpenRouter API Key (Sadece ücretsiz :free model kullanır, para çekmez)
+# Çeviri için OpenRouter API Key (Sadece ücretsiz :free modeller kullanır, para çekmez)
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
-OPENROUTER_MODEL = os.getenv(
-    "OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"
-).strip()
+ENV_MODEL = os.getenv("OPENROUTER_MODEL", "").strip()
+
+# Sırayla denenecek ücretsiz modeller (biri 429/404 verirse otomatik diğerine geçer)
+FREE_MODELS = [
+    m for m in [
+        ENV_MODEL,
+        "openrouter/free",
+        "google/gemma-3-27b-it:free",
+        "google/gemma-3-12b-it:free",
+        "qwen/qwen3-8b:free",
+        "mistralai/mistral-7b-instruct:free",
+    ]
+    if m
+]
+# Tekrarlananları temizle (sırayı koru)
+FREE_MODELS = list(dict.fromkeys(FREE_MODELS))
 
 # Yedek Gemini (geçerli AIzaSy... anahtar varsa)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
-# ElevenLabs girilmezse yedek ücretsiz ses (Kadın: tr-TR-EmelNeural)
+# ElevenLabs girilmezse yedek ücretsiz ses
 TTS_VOICE = os.getenv("TTS_VOICE", "tr-TR-EmelNeural")
-
-# Hedef dil (senin konuşma dilin: Türkçe)
 TARGET_LANG = os.getenv("TARGET_LANG", "tr").strip()
 
 logging.basicConfig(
@@ -109,8 +121,7 @@ def _is_convertible_media(message) -> bool:
     return False
 
 
-def _openrouter_translate_sync(text: str) -> str:
-    """OpenRouter ücretsiz (:free) model ile doğal, günlük konuşma üslubunda Türkçe'ye çevirir."""
+def _call_openrouter_model(text: str, model: str) -> str:
     url = "https://openrouter.ai/api/v1/chat/completions"
     prompt = (
         "Sen bir Telegram sesli mesaj çevirmenisin. Aşağıdaki metni analiz et:\n"
@@ -122,7 +133,7 @@ def _openrouter_translate_sync(text: str) -> str:
         f"Metin:\n{text}"
     )
     payload = json.dumps({
-        "model": OPENROUTER_MODEL,
+        "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.4,
     }).encode("utf-8")
@@ -137,7 +148,7 @@ def _openrouter_translate_sync(text: str) -> str:
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="ignore")
-        raise RuntimeError(f"OpenRouter {e.code}: {err_body}")
+        raise RuntimeError(f"OpenRouter ({model}) {e.code}: {err_body}")
 
     result = (
         data.get("choices", [{}])[0]
@@ -146,8 +157,23 @@ def _openrouter_translate_sync(text: str) -> str:
         .strip()
     )
     if not result:
-        raise RuntimeError("OpenRouter çevirisi boş döndü.")
+        raise RuntimeError(f"OpenRouter ({model}) boş yanıt döndürdü.")
     return result
+
+
+def _openrouter_translate_sync(text: str) -> str:
+    last_err = None
+    for model in FREE_MODELS:
+        try:
+            logger.info("Çeviri deneniyor -> %s", model)
+            res = _call_openrouter_model(text, model)
+            logger.info("Çeviri başarılı -> %s", model)
+            return res
+        except Exception as exc:
+            last_err = exc
+            logger.warning("Model başarısız (%s), sıradakine geçiliyor: %s", model, exc)
+            time.sleep(1.5)
+    raise RuntimeError(f"Tüm ücretsiz OpenRouter modelleri başarısız: {last_err}")
 
 
 def _gemini_translate_sync(text: str) -> str:
@@ -188,46 +214,19 @@ def _gemini_translate_sync(text: str) -> str:
     return result
 
 
-def _google_translate_sync(text: str, target_lang: str = "tr") -> str:
-    query = urllib.parse.urlencode({
-        "client": "gtx",
-        "sl": "auto",
-        "tl": target_lang,
-        "dt": "t",
-        "q": text,
-    })
-    url = f"https://translate.googleapis.com/translate_a/single?{query}"
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "Mozilla/5.0"},
-    )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        raw = resp.read().decode("utf-8")
-    data = json.loads(raw)
-    translated = "".join(part[0] for part in data[0] if part and part[0])
-    if not translated.strip():
-        raise RuntimeError("Google çevirisi boş döndü.")
-    return translated.strip()
-
-
 def _translate_to_target_sync(text: str) -> str:
-    # 1) OpenRouter ücretsiz model (en güvenilir, 429 vermez)
+    # 1) OpenRouter çoklu ücretsiz model havuzu
     if OPENROUTER_API_KEY:
-        try:
-            return _openrouter_translate_sync(text)
-        except Exception as exc:
-            logger.warning("OpenRouter çevirisi başarısız: %s", exc)
-            raise
+        return _openrouter_translate_sync(text)
 
-    # 2) Yedek: Gemini API
+    # 2) Yedek: Gemini API (geçerli AIza anahtarı varsa)
     if GEMINI_API_KEY and GEMINI_API_KEY.startswith("AIza"):
-        try:
-            return _gemini_translate_sync(text)
-        except Exception as exc:
-            logger.warning("Gemini çevirisi başarısız: %s", exc)
+        return _gemini_translate_sync(text)
 
-    # 3) Son yedek: Google Translate
-    return _google_translate_sync(text, TARGET_LANG)
+    raise RuntimeError(
+        "Render Environment'ta OPENROUTER_API_KEY tanımlı değil! "
+        "Lütfen OPENROUTER_API_KEY ekleyin."
+    )
 
 
 async def translate_to_target(text: str) -> str:
@@ -606,10 +605,10 @@ async def main() -> None:
             await _report_error(event, f"Beklenmeyen hata: {exc}")
 
     logger.info(
-        "Userbot aktif! Hesap: %s | Mod: %s | Çeviri: %s",
+        "Userbot aktif! Hesap: %s | Mod: %s | OpenRouter Havuzu: %s",
         username,
         "ElevenLabs (Pınar)" if (ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID) else TTS_VOICE,
-        f"OpenRouter ({OPENROUTER_MODEL})" if OPENROUTER_API_KEY else "Google Translate",
+        ", ".join(FREE_MODELS) if OPENROUTER_API_KEY else "ANAHTAR YOK",
     )
 
     try:
