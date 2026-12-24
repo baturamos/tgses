@@ -37,27 +37,16 @@ API_HASH = "0afc16958e2bbbe9ca0eae00fa198b05"
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "").strip()
 
-# Çeviri için OpenRouter API Key (Sadece ücretsiz :free modeller kullanır, para çekmez)
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
-ENV_MODEL = os.getenv("OPENROUTER_MODEL", "").strip()
-
-# Sırayla denenecek ücretsiz modeller (biri 429/404 verirse otomatik diğerine geçer)
-FREE_MODELS = [
-    m for m in [
-        ENV_MODEL,
-        "openrouter/free",
-        "google/gemma-3-27b-it:free",
-        "google/gemma-3-12b-it:free",
-        "qwen/qwen3-8b:free",
-        "mistralai/mistral-7b-instruct:free",
-    ]
-    if m
-]
-# Tekrarlananları temizle (sırayı koru)
-FREE_MODELS = list(dict.fromkeys(FREE_MODELS))
-
-# Yedek Gemini (geçerli AIzaSy... anahtar varsa)
+# Hızlı ve doğal Türkçe çeviri için Resmi Gemini API Ayarları
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+
+# Önce en hızlı/sakin model, 503/hata verirse yedek model
+GEMINI_MODELS = list(dict.fromkeys([
+    "gemini-3.5-flash-lite",
+    GEMINI_MODEL,
+    "gemini-3.8-flash",
+]))
 
 # ElevenLabs girilmezse yedek ücretsiz ses
 TTS_VOICE = os.getenv("TTS_VOICE", "tr-TR-EmelNeural")
@@ -121,117 +110,73 @@ def _is_convertible_media(message) -> bool:
     return False
 
 
-def _call_openrouter_model(text: str, model: str) -> str:
-    url = "https://openrouter.ai/api/v1/chat/completions"
+def _gemini_translate_sync(text: str) -> str:
+    if not GEMINI_API_KEY:
+        raise RuntimeError(
+            "Render Environment'ta GEMINI_API_KEY tanımlı değil! "
+            "Lütfen GEMINI_API_KEY ekleyin."
+        )
+
     prompt = (
         "Sen bir Telegram sesli mesaj çevirmenisin. Aşağıdaki metni analiz et:\n"
         "- Metin yabancı bir dildeyse (örneğin Çince, İngilizce vb.), Türkiye'de günlük hayatta "
-        "konuşulduğu gibi tamamen doğal, akıcı ve insan ağzından çıkmış gibi samimi bir Türkçe'ye çevir. "
+        "konuşulduğu gibi tamamen doğal, akıcı, devrik olmayan ve insan ağzından çıkmış gibi samimi bir Türkçe'ye çevir. "
         "Asla kitabi, robotik veya kelime kelime çeviri yapma.\n"
         "- Metin zaten Türkçe ise anlamını ve üslubunu koruyarak sesli okumaya uygun, akıcı şekilde bırak.\n"
-        "- Sadece okunacak Türkçe metni döndür. Açıklama, tırnak işareti veya ön ek yazma.\n\n"
-        f"Metin:\n{text}"
-    )
-    payload = json.dumps({
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.4,
-    }).encode("utf-8")
-
-    headers = {
-        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="ignore")
-        raise RuntimeError(f"OpenRouter ({model}) {e.code}: {err_body}")
-
-    result = (
-        data.get("choices", [{}])[0]
-        .get("message", {})
-        .get("content", "")
-        .strip()
-    )
-    if not result:
-        raise RuntimeError(f"OpenRouter ({model}) boş yanıt döndürdü.")
-    return result
-
-
-def _openrouter_translate_sync(text: str) -> str:
-    last_err = None
-    for model in FREE_MODELS:
-        try:
-            logger.info("Çeviri deneniyor -> %s", model)
-            res = _call_openrouter_model(text, model)
-            logger.info("Çeviri başarılı -> %s", model)
-            return res
-        except Exception as exc:
-            last_err = exc
-            logger.warning("Model başarısız (%s), sıradakine geçiliyor: %s", model, exc)
-            time.sleep(1.5)
-    raise RuntimeError(f"Tüm ücretsiz OpenRouter modelleri başarısız: {last_err}")
-
-
-def _gemini_translate_sync(text: str) -> str:
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}"
-    )
-    prompt = (
-        "Sen bir Telegram sesli mesaj çevirmenisin. Aşağıdaki metni analiz et:\n"
-        "- Metin yabancı bir dildeyse (örneğin Çince, İngilizce vb.), Türkiye'de günlük hayatta "
-        "konuşulduğu gibi tamamen doğal, akıcı ve insan ağzından çıkmış gibi samimi bir Türkçe'ye çevir.\n"
-        "- Metin zaten Türkçe ise olduğu gibi bırak.\n"
-        "- Sadece okunacak Türkçe metni döndür.\n\n"
+        "- Sadece okunacak nihai Türkçe metni döndür. Açıklama, tırnak işareti veya ön ek yazma.\n\n"
         f"Metin:\n{text}"
     )
     payload = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.4},
+        "generationConfig": {"temperature": 0.3},
     }).encode("utf-8")
 
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    result = (
-        data.get("candidates", [{}])[0]
-        .get("content", {})
-        .get("parts", [{}])[0]
-        .get("text", "")
-        .strip()
-    )
-    if not result:
-        raise RuntimeError("Gemini çevirisi boş döndü.")
-    return result
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY,
+    }
 
+    last_err = None
+    for model in GEMINI_MODELS:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent?key={GEMINI_API_KEY}"
+        )
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            logger.info("Gemini çeviri deneniyor -> %s", model)
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            result = (
+                data.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [{}])[0]
+                .get("text", "")
+                .strip()
+            )
+            if result:
+                logger.info("Gemini çeviri başarılı -> %s", model)
+                return result.strip('"').strip("'")
+            last_err = f"Gemini ({model}) boş yanıt döndürdü."
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="ignore")
+            last_err = f"Gemini ({model}) {e.code}: {err_body[:200]}"
+            logger.warning("Model başarısız (%s), sıradakine geçiliyor: %s", model, last_err)
+        except Exception as exc:
+            last_err = f"Gemini ({model}) hatası: {exc}"
+            logger.warning("Model başarısız (%s), sıradakine geçiliyor: %s", model, last_err)
 
-def _translate_to_target_sync(text: str) -> str:
-    # 1) OpenRouter çoklu ücretsiz model havuzu
-    if OPENROUTER_API_KEY:
-        return _openrouter_translate_sync(text)
-
-    # 2) Yedek: Gemini API (geçerli AIza anahtarı varsa)
-    if GEMINI_API_KEY and GEMINI_API_KEY.startswith("AIza"):
-        return _gemini_translate_sync(text)
-
-    raise RuntimeError(
-        "Render Environment'ta OPENROUTER_API_KEY tanımlı değil! "
-        "Lütfen OPENROUTER_API_KEY ekleyin."
-    )
+    raise RuntimeError(f"Tüm Gemini modelleri başarısız: {last_err}")
 
 
 async def translate_to_target(text: str) -> str:
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, _translate_to_target_sync, text)
+    return await loop.run_in_executor(None, _gemini_translate_sync, text)
 
 
 def _elevenlabs_tts_sync(text: str, output_mp3: Path) -> Path:
@@ -605,10 +550,10 @@ async def main() -> None:
             await _report_error(event, f"Beklenmeyen hata: {exc}")
 
     logger.info(
-        "Userbot aktif! Hesap: %s | Mod: %s | OpenRouter Havuzu: %s",
+        "Userbot aktif! Hesap: %s | Mod: %s | Gemini Modelleri: %s",
         username,
         "ElevenLabs (Pınar)" if (ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID) else TTS_VOICE,
-        ", ".join(FREE_MODELS) if OPENROUTER_API_KEY else "ANAHTAR YOK",
+        ", ".join(GEMINI_MODELS),
     )
 
     try:
