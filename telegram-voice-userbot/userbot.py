@@ -138,36 +138,48 @@ def _gemini_translate_sync(text: str) -> str:
         .get("text", "")
         .strip()
     )
-    return result or text
+    if not result:
+        raise RuntimeError("Gemini çevirisi boş döndü.")
+    return result
 
 
 def _google_translate_sync(text: str, target_lang: str = "tr") -> str:
-    """Gemini anahtarı yoksa ücretsiz Google Translate ile yedek çeviri yapar."""
-    try:
-        query = urllib.parse.urlencode({
-            "client": "gtx",
-            "sl": "auto",
-            "tl": target_lang,
-            "dt": "t",
-            "q": text,
-        })
-        url = f"https://translate.googleapis.com/translate_a/single?{query}"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        translated = "".join(part[0] for part in data[0] if part and part[0])
-        return translated.strip() or text
-    except Exception as exc:
-        logger.warning("Çeviri yapılamadı, orijinal metin kullanılacak: %s", exc)
-        return text
+    """Gelen metni (Çince vb.) ücretsiz Google Translate ile Türkçe'ye çevirir."""
+    query = urllib.parse.urlencode({
+        "client": "gtx",
+        "sl": "auto",
+        "tl": target_lang,
+        "dt": "t",
+        "q": text,
+    })
+    url = f"https://translate.googleapis.com/translate_a/single?{query}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            )
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        raw = resp.read().decode("utf-8")
+    data = json.loads(raw)
+    translated = "".join(part[0] for part in data[0] if part and part[0])
+    if not translated.strip():
+        raise RuntimeError("Çeviri boş döndü.")
+    return translated.strip()
 
 
 def _translate_to_target_sync(text: str) -> str:
+    # 1) Gemini API anahtarı varsa önce doğal/samimi Türkçe çeviri dene
     if GEMINI_API_KEY:
         try:
             return _gemini_translate_sync(text)
         except Exception as exc:
             logger.warning("Gemini çevirisi başarısız, Google Translate deneniyor: %s", exc)
+
+    # 2) Yoksa veya hata verdiyse Google Translate ile Türkçe'ye çevir (hata verirse gizlemez)
     return _google_translate_sync(text, TARGET_LANG)
 
 
@@ -424,7 +436,7 @@ async def main() -> None:
             return
 
         try:
-            # Çeviri botu mantığıyla (Gemini varsa doğal, yoksa Google Translate) Türkçe'ye çevir
+            # Çince veya başka bir dildeyse önce Türkçe'ye çevir (hata olursa gizlemeden bildir)
             seslendirilecek_metin = await translate_to_target(metin)
 
             with tempfile.TemporaryDirectory(prefix="tg_tts_") as tmp_dir:
