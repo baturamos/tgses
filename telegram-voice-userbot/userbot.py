@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Optional
@@ -35,8 +36,14 @@ API_HASH = "0afc16958e2bbbe9ca0eae00fa198b05"
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "").strip()
 
+# Çeviri botu üslubu için Gemini API Key (Render Environment'tan okunur)
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+
 # ElevenLabs girilmezse yedek ücretsiz ses (Kadın: tr-TR-EmelNeural)
 TTS_VOICE = os.getenv("TTS_VOICE", "tr-TR-EmelNeural")
+
+# Hedef dil (senin konuşma dilin: Türkçe)
+TARGET_LANG = os.getenv("TARGET_LANG", "tr").strip()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -94,6 +101,79 @@ def _is_convertible_media(message) -> bool:
             return True
 
     return False
+
+
+def _gemini_translate_sync(text: str) -> str:
+    """Çeviri botundaki aynı doğal, günlük konuşma üslubuyla Türkçe'ye çevirir."""
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}"
+    )
+    prompt = (
+        "Sen bir Telegram sesli mesaj çevirmenisin. Aşağıdaki metni analiz et:\n"
+        "- Metin yabancı bir dildeyse (örneğin Çince, İngilizce vb.), Türkiye'de günlük hayatta "
+        "konuşulduğu gibi tamamen doğal, akıcı ve insan ağzından çıkmış gibi samimi bir Türkçe'ye çevir. "
+        "Asla kitabi, robotik veya kelime kelime çeviri yapma.\n"
+        "- Metin zaten Türkçe ise anlamını ve üslubunu koruyarak sesli okumaya uygun, akıcı şekilde bırak.\n"
+        "- Sadece okunacak Türkçe metni döndür. Açıklama, tırnak işareti veya ön ek yazma.\n\n"
+        f"Metin:\n{text}"
+    )
+    payload = json.dumps({
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.4},
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    result = (
+        data.get("candidates", [{}])[0]
+        .get("content", {})
+        .get("parts", [{}])[0]
+        .get("text", "")
+        .strip()
+    )
+    return result or text
+
+
+def _google_translate_sync(text: str, target_lang: str = "tr") -> str:
+    """Gemini anahtarı yoksa ücretsiz Google Translate ile yedek çeviri yapar."""
+    try:
+        query = urllib.parse.urlencode({
+            "client": "gtx",
+            "sl": "auto",
+            "tl": target_lang,
+            "dt": "t",
+            "q": text,
+        })
+        url = f"https://translate.googleapis.com/translate_a/single?{query}"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        translated = "".join(part[0] for part in data[0] if part and part[0])
+        return translated.strip() or text
+    except Exception as exc:
+        logger.warning("Çeviri yapılamadı, orijinal metin kullanılacak: %s", exc)
+        return text
+
+
+def _translate_to_target_sync(text: str) -> str:
+    if GEMINI_API_KEY:
+        try:
+            return _gemini_translate_sync(text)
+        except Exception as exc:
+            logger.warning("Gemini çevirisi başarısız, Google Translate deneniyor: %s", exc)
+    return _google_translate_sync(text, TARGET_LANG)
+
+
+async def translate_to_target(text: str) -> str:
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, _translate_to_target_sync, text)
 
 
 def _elevenlabs_tts_sync(text: str, output_mp3: Path) -> Path:
@@ -331,7 +411,7 @@ async def main() -> None:
     my_id = me.id
     username = f"@{me.username}" if getattr(me, "username", None) else str(me.id)
 
-    # 1) KAYITLI MESAJLAR OTOMATİK SESLENDİRME
+    # 1) KAYITLI MESAJLAR OTOMATİK ÇEVİRİ + SESLENDİRME
     @client.on(events.NewMessage())
     async def auto_tts_saved_messages(event: events.NewMessage.Event) -> None:
         if event.chat_id != my_id:
@@ -344,12 +424,15 @@ async def main() -> None:
             return
 
         try:
+            # Çeviri botu mantığıyla (Gemini varsa doğal, yoksa Google Translate) Türkçe'ye çevir
+            seslendirilecek_metin = await translate_to_target(metin)
+
             with tempfile.TemporaryDirectory(prefix="tg_tts_") as tmp_dir:
                 tmp_path = Path(tmp_dir)
                 mp3_file = tmp_path / "tts.mp3"
                 ogg_file = tmp_path / "voice.ogg"
 
-                await text_to_mp3(metin, mp3_file)
+                await text_to_mp3(seslendirilecek_metin, mp3_file)
                 await convert_to_ogg_opus(mp3_file, ogg_file)
 
                 duration = await _probe_duration(ogg_file)
@@ -369,7 +452,7 @@ async def main() -> None:
                     voice_note=True,
                     attributes=attributes,
                 )
-                logger.info("Kayıtlı Mesajlar metni seslendirildi.")
+                logger.info("Kayıtlı Mesajlar metni doğal Türkçe olarak seslendirildi.")
         except Exception as exc:
             logger.exception("Otomatik TTS hatası: %s", exc)
             await client.send_message("me", f"❌ Seslendirme hatası: {exc}")
@@ -466,9 +549,10 @@ async def main() -> None:
             await _report_error(event, f"Beklenmeyen hata: {exc}")
 
     logger.info(
-        "Userbot aktif! Hesap: %s | Mod: %s",
+        "Userbot aktif! Hesap: %s | Mod: %s | Çeviri: %s",
         username,
         "ElevenLabs (Pınar)" if (ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID) else TTS_VOICE,
+        "Gemini (Doğal Türkçe)" if GEMINI_API_KEY else "Google Translate",
     )
 
     try:
