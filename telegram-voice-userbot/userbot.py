@@ -8,6 +8,8 @@ import shutil
 import sys
 import tempfile
 import threading
+import urllib.request
+import json
 from pathlib import Path
 from typing import Optional
 
@@ -28,7 +30,11 @@ from telethon.tl.types import DocumentAttributeAudio
 API_ID = 38597481
 API_HASH = "0afc16958e2bbbe9ca0eae00fa198b05"
 
-# Türkçe kadın sesi (edge-tts'teki doğal Türkçe kadın sesi: tr-TR-EmelNeural)
+# ElevenLabs (Pınar sesi için Render Environment'tan okunur)
+ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
+ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "").strip()
+
+# ElevenLabs girilmezse yedek ücretsiz ses (Kadın: tr-TR-EmelNeural)
 TTS_VOICE = os.getenv("TTS_VOICE", "tr-TR-EmelNeural")
 
 logging.basicConfig(
@@ -62,25 +68,19 @@ def start_health_server() -> None:
 
 
 def _check_environment() -> str:
-    """Başlangıçta gerekli ortam değişkenini ve ffmpeg kurulumunu doğrular."""
     session_str = os.getenv("TG_SESSION", "").strip()
     if not session_str:
-        logger.error(
-            "TG_SESSION ortam değişkeni tanımlı değil. "
-            "Önce yerel makinede 'python gen_session.py' çalıştırıp "
-            "çıktıyı Railway/Render ortam değişkenlerine TG_SESSION olarak ekleyin."
-        )
+        logger.error("TG_SESSION ortam değişkeni tanımlı değil.")
         sys.exit(1)
 
     if shutil.which("ffmpeg") is None:
-        logger.error("ffmpeg sistemde bulunamadı. Lütfen ffmpeg kurulu ortam kullanın.")
+        logger.error("ffmpeg sistemde bulunamadı.")
         sys.exit(1)
 
     return session_str
 
 
 def _is_convertible_media(message) -> bool:
-    """Yanıtlanan mesajın sese dönüştürülebilir bir medya içerip içermediğini kontrol eder."""
     if not message or not message.media:
         return False
 
@@ -95,18 +95,40 @@ def _is_convertible_media(message) -> bool:
     return False
 
 
+def _elevenlabs_tts_sync(text: str, output_mp3: Path) -> Path:
+    url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
+    headers = {
+        "xi-api-key": ELEVENLABS_API_KEY,
+        "Content-Type": "application/json",
+        "Accept": "audio/mpeg",
+    }
+    payload = json.dumps({
+        "text": text,
+        "model_id": "eleven_multilingual_v2",
+        "voice_settings": {
+            "stability": 0.5,
+            "similarity_boost": 0.75,
+        },
+    }).encode("utf-8")
+
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        output_mp3.write_bytes(resp.read())
+    return output_mp3
+
+
 async def text_to_mp3(text: str, output_mp3: Path) -> Path:
-    """Metni edge-tts ile doğal Türkçe MP3 ses dosyasına dönüştürür."""
+    """ElevenLabs anahtarları varsa Pınar sesini, yoksa edge-tts EmelNeural kullanır."""
+    if ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, _elevenlabs_tts_sync, text, output_mp3)
+
     communicate = edge_tts.Communicate(text, TTS_VOICE)
     await communicate.save(str(output_mp3))
     return output_mp3
 
 
 async def convert_to_ogg_opus(input_path: Path, output_path: Path) -> Path:
-    """
-    Gelen ses/medya dosyasını ffmpeg ile Telegram sesli mesaj formatına
-    (.ogg / libopus, 48k, VBR açık, VoIP uygulaması) dönüştürür.
-    """
     cmd = [
         "ffmpeg",
         "-y",
@@ -147,7 +169,6 @@ async def convert_to_ogg_opus(input_path: Path, output_path: Path) -> Path:
 
 
 async def _probe_duration(audio_path: Path) -> int:
-    """ffprobe ile ses süresini tam saniye olarak döndürür."""
     if shutil.which("ffprobe") is None:
         return 0
 
@@ -178,7 +199,6 @@ async def _probe_duration(audio_path: Path) -> int:
 
 
 def _pack_5bit_waveform(bars: list[int]) -> bytes:
-    """Telegram'ın beklediği 5-bit paketlenmiş dalga formu bayt dizisini üretir."""
     bit_buffer = 0
     bit_count = 0
     out = bytearray()
@@ -199,7 +219,6 @@ def _pack_5bit_waveform(bars: list[int]) -> bytes:
 
 
 async def _build_waveform(audio_path: Path, num_bars: int = 100) -> Optional[bytes]:
-    """ffmpeg ile sesin genlik verisinden Telegram uyumlu dalga formu üretir."""
     cmd = [
         "ffmpeg",
         "-v",
@@ -257,7 +276,6 @@ async def _build_waveform(audio_path: Path, num_bars: int = 100) -> Optional[byt
 
 
 async def _resolve_target(client: TelegramClient, raw_target: str):
-    """Hedef parametresini ('me', '@kullanici' veya sayısal ID) Telegram varlığına çevirir."""
     target = raw_target.strip()
     if target.lower() == "me":
         return "me"
@@ -269,7 +287,6 @@ async def _resolve_target(client: TelegramClient, raw_target: str):
 
 
 async def _report_error(event: events.NewMessage.Event, message: str) -> None:
-    """Komut mesajını hata bilgisiyle günceller; düzenlenemezse yanıt gönderir."""
     text = f"❌ {message}"
     try:
         await event.edit(text)
@@ -287,9 +304,7 @@ async def main() -> None:
     try:
         session = StringSession(session_str)
     except ValueError:
-        logger.error(
-            "TG_SESSION biçimi geçersiz. Lütfen gen_session.py çıktısını eksiksiz kopyalayın."
-        )
+        logger.error("TG_SESSION biçimi geçersiz.")
         sys.exit(1)
 
     client = TelegramClient(
@@ -303,10 +318,7 @@ async def main() -> None:
 
     await client.connect()
     if not await client.is_user_authorized():
-        logger.error(
-            "TG_SESSION geçersiz veya oturum süresi dolmuş. "
-            "Lütfen gen_session.py ile yeni bir StringSession üretin."
-        )
+        logger.error("TG_SESSION geçersiz veya oturum süresi dolmuş.")
         await client.disconnect()
         sys.exit(1)
 
@@ -314,17 +326,16 @@ async def main() -> None:
     my_id = me.id
     username = f"@{me.username}" if getattr(me, "username", None) else str(me.id)
 
-    # 1) KAYITLI MESAJLAR OTOMATİK SESLENDİRME:
-    # Kayıtlı Mesajlar'a (Saved Messages) attığın veya ilettiğin HER metni
-    # ekstra komut/kelime yazmana gerek kalmadan otomatik sesli mesaja çevirir.
-    @client.on(events.NewMessage(chats=my_id))
+    # 1) KAYITLI MESAJLAR OTOMATİK SESLENDİRME
+    @client.on(events.NewMessage())
     async def auto_tts_saved_messages(event: events.NewMessage.Event) -> None:
-        metin = (event.raw_text or "").strip()
-        if not metin or metin.startswith("/voice") or metin.startswith("❌"):
+        if event.chat_id != my_id:
+            return
+        if event.voice:
             return
 
-        # Kendi gönderdiğimiz sesli mesajı tekrar işlememek için medya kontrolü
-        if event.voice:
+        metin = (event.raw_text or "").strip()
+        if not metin or metin.startswith("/voice") or metin.startswith("❌"):
             return
 
         try:
@@ -353,11 +364,12 @@ async def main() -> None:
                     voice_note=True,
                     attributes=attributes,
                 )
-                logger.info("Kayıtlı Mesajlar metni seslendirildi (%s).", TTS_VOICE)
+                logger.info("Kayıtlı Mesajlar metni seslendirildi.")
         except Exception as exc:
             logger.exception("Otomatik TTS hatası: %s", exc)
+            await client.send_message("me", f"❌ Seslendirme hatası: {exc}")
 
-    # 2) MANUEL /voice KOMUTU: Yanıtlanan ses/medya dosyasını iletildi etiketi olmadan gönderir.
+    # 2) MANUEL /voice KOMUTU
     @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^/voice(?:\s+(.*))?$"))
     async def handle_voice_command(event: events.NewMessage.Event) -> None:
         raw_arg = (event.pattern_match.group(1) or "").strip()
@@ -393,13 +405,9 @@ async def main() -> None:
         try:
             target_entity = await _resolve_target(client, target_arg)
         except (UsernameNotOccupiedError, UsernameInvalidError, PeerIdInvalidError, ValueError):
-            await _report_error(
-                event,
-                f"Hedef bulunamadı veya geçersiz: `{target_arg}`",
-            )
+            await _report_error(event, f"Hedef bulunamadı veya geçersiz: `{target_arg}`")
             return
         except RPCError as exc:
-            logger.exception("Hedef çözümlenirken RPC hatası oluştu.")
             await _report_error(event, f"Hedefe erişilemedi: {exc.message}")
             return
 
@@ -442,23 +450,21 @@ async def main() -> None:
             logger.info("Sesli mesaj başarıyla gönderildi -> %s", target_arg)
 
         except FloodWaitError as exc:
-            logger.warning("Telegram FloodWait: %s saniye", exc.seconds)
-            await _report_error(
-                event,
-                f"Telegram hız sınırına takıldı. {exc.seconds} saniye sonra tekrar deneyin.",
-            )
+            await _report_error(event, f"Telegram hız sınırına takıldı. {exc.seconds} saniye sonra tekrar deneyin.")
         except ChatWriteForbiddenError:
             await _report_error(event, f"`{target_arg}` sohbetine yazma izniniz yok.")
         except UserIsBlockedError:
-            await _report_error(event, f"`{target_arg}` kullanıcısı sizi engellemiş veya siz engellemişsiniz.")
+            await _report_error(event, f"`{target_arg}` kullanıcısı sizi engellemiş.")
         except RuntimeError as exc:
-            logger.error("Dönüştürme hatası: %s", exc)
             await _report_error(event, str(exc))
         except Exception as exc:
-            logger.exception("Beklenmeyen hata oluştu.")
             await _report_error(event, f"Beklenmeyen hata: {exc}")
 
-    logger.info("Userbot aktif! Hesap: %s | Ses: %s | Kayıtlı Mesajlar otomatik TTS açık.", username, TTS_VOICE)
+    logger.info(
+        "Userbot aktif! Hesap: %s | Mod: %s",
+        username,
+        "ElevenLabs (Pınar)" if (ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID) else TTS_VOICE,
+    )
 
     try:
         await client.run_until_disconnected()
