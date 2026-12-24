@@ -35,15 +35,16 @@ from telethon.tl.types import DocumentAttributeAudio
 API_ID = 38597481
 API_HASH = "0afc16958e2bbbe9ca0eae00fa198b05"
 
-# ElevenLabs (Pınar sesi için Render Environment'tan okunur)
+# ElevenLabs Ayarları (Render Environment'tan okunur)
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "").strip()
-ELEVENLABS_MODEL_ID = os.getenv("ELEVENLABS_MODEL_ID", "eleven_multilingual_v2").strip()
+ELEVENLABS_MODEL_ID = os.getenv("ELEVENLABS_MODEL_ID", "eleven_v3").strip()
 
-# İsteğe bağlı Render Env ile hız/doğallık ayarı (dengeli insansı değerler)
-ELEVENLABS_SPEED = float(os.getenv("ELEVENLABS_SPEED", "0.94"))
-ELEVENLABS_STABILITY = float(os.getenv("ELEVENLABS_STABILITY", "0.40"))
-ELEVENLABS_STYLE = float(os.getenv("ELEVENLABS_STYLE", "0.20"))
+# İsteğe bağlı Render Env ile hız/doğallık ayarı
+ELEVENLABS_SPEED = float(os.getenv("ELEVENLABS_SPEED", "0.90"))
+ELEVENLABS_STABILITY = float(os.getenv("ELEVENLABS_STABILITY", "0.45"))
+ELEVENLABS_STYLE = float(os.getenv("ELEVENLABS_STYLE", "0.15"))
+ELEVENLABS_AUTO_TAGS = os.getenv("ELEVENLABS_AUTO_TAGS", "true").strip().lower() in ("1", "true", "yes", "on")
 
 # Hızlı ve doğal Türkçe çeviri için Resmi Gemini API Ayarları
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
@@ -69,6 +70,11 @@ _RECENT_TTS: dict[str, float] = {}
 _RECENT_TTS_TTL = 60.0
 
 
+def _is_tag_capable_model(model_id: str) -> bool:
+    m = model_id.lower()
+    return ("v3" in m) or ("v4" in m)
+
+
 def _is_duplicate_tts(text: str) -> bool:
     now = time.monotonic()
     expired = [k for k, ts in _RECENT_TTS.items() if now - ts > _RECENT_TTS_TTL]
@@ -82,10 +88,10 @@ def _is_duplicate_tts(text: str) -> bool:
 
 
 def _naturalize_for_tts(text: str) -> str:
-    """Metne zorlama üç nokta koymadan, ElevenLabs'in anladığı doğal nefes/bekleme etiketleri ekler."""
+    """Metni ElevenLabs modeline göre doğal okuma ve doğru para birimi telaffuzuna hazırlar."""
     text = text.strip()
     replacements = {
-        r"\bTL\b": "tele",
+        r"\bTL\b": "lira",
         r"\bvb\.\b": "vesaire",
         r"\bvs\.\b": "vesaire",
         r"\börn\.\b": "örneğin",
@@ -98,11 +104,18 @@ def _naturalize_for_tts(text: str) -> str:
 
     # Fazla üç noktaları temizle
     text = re.sub(r"\.{3,}", ".", text)
-    # Cümle sonlarına kısa ve doğal bir nefes arası ekle
+
+    if _is_tag_capable_model(ELEVENLABS_MODEL_ID) and ELEVENLABS_AUTO_TAGS:
+        # v3 / v4 modellerde köşeli parantez auto-tag'leri korunur
+        text = re.sub(r"\s+", " ", text).strip()
+        return text
+
+    # v2 vb. modellerde köşeli parantez etiketleri sesli okunmasın diye temizle
+    text = re.sub(r"\[[^\]]+\]", "", text)
     text = re.sub(r"\.\s+", '. <break time="0.45s" /> ', text)
     text = re.sub(r"\?\s+", '? <break time="0.5s" /> ', text)
     text = re.sub(r"!\s+", '! <break time="0.4s" /> ', text)
-    return text
+    return re.sub(r"\s+", " ", text).strip()
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -162,13 +175,21 @@ def _gemini_translate_sync(text: str) -> str:
             "Lütfen GEMINI_API_KEY ekleyin."
         )
 
+    use_tags = _is_tag_capable_model(ELEVENLABS_MODEL_ID) and ELEVENLABS_AUTO_TAGS
+    tag_instruction = (
+        "- ElevenLabs v3/v4 ses efektleri için cümle içinde gerçekten doğal duran 1-2 yere "
+        "ölçülü şekilde [short pause], [sighs], [softly] veya [chuckles] gibi İngilizce köşeli parantez etiketleri ekleyebilirsin. Abartma.\n"
+        if use_tags
+        else "- Köşeli parantez ([...]) etiketi ekleme; sadece normal noktalama kullan.\n"
+    )
+
     prompt = (
         "Sen bir Telegram sesli mesaj çevirmenisin. Aşağıdaki metni analiz et:\n"
         "- Metin yabancı bir dildeyse (örneğin Çince, İngilizce vb.), Türkiye'de birinin "
         "telefonda doğal ve samimi bir sesli mesaj atacağı gibi akıcı Türkçeye çevir.\n"
         "- Metin zaten Türkçe ise anlamını koruyarak rahat, günlük konuşma diline yaklaştır.\n"
-        "- Üç nokta (...) veya tire (—) ekleme; sadece normal noktalama (nokta, virgül, soru işareti) kullan.\n"
-        "- Kısaltmaları ve para birimlerini okunuşla yaz (örn. TL -> tele).\n"
+        "- Para birimlerini asla 'tele' yazma; 'TL' geçiyorsa 'lira' olarak yaz (örn. 1000 TL -> bin lira).\n"
+        f"{tag_instruction}"
         "- Sadece okunacak nihai Türkçe metni döndür. Açıklama, tırnak işareti veya ön ek yazma.\n\n"
         f"Metin:\n{text}"
     )
@@ -266,9 +287,8 @@ async def text_to_mp3(text: str, output_mp3: Path) -> Path:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, _elevenlabs_tts_sync, text, output_mp3)
 
-    # edge-tts SSML <break> etiketini ham okumasın diye temizle
-    clean_text = re.sub(r"<break[^>]*/>", "", _naturalize_for_tts(text))
-    communicate = edge_tts.Communicate(clean_text, TTS_VOICE, rate="-6%")
+    clean_text = re.sub(r"<break[^>]*/>|\[[^\]]+\]", "", _naturalize_for_tts(text))
+    communicate = edge_tts.Communicate(clean_text, TTS_VOICE, rate="-8%")
     await communicate.save(str(output_mp3))
     return output_mp3
 
@@ -612,12 +632,13 @@ async def main() -> None:
             await _report_error(event, f"Beklenmeyen hata: {exc}")
 
     logger.info(
-        "Userbot aktif! Hesap: %s | Mod: %s (speed=%.2f, stability=%.2f, style=%.2f) | Gemini Modelleri: %s",
+        "Userbot aktif! Hesap: %s | Mod: %s (speed=%.2f, stability=%.2f, style=%.2f, auto_tags=%s) | Gemini Modelleri: %s",
         username,
         f"ElevenLabs ({ELEVENLABS_MODEL_ID})" if (ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID) else TTS_VOICE,
         ELEVENLABS_SPEED,
         ELEVENLABS_STABILITY,
         ELEVENLABS_STYLE,
+        ELEVENLABS_AUTO_TAGS,
         ", ".join(GEMINI_MODELS),
     )
 
