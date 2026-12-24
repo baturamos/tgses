@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -37,6 +38,7 @@ API_HASH = "0afc16958e2bbbe9ca0eae00fa198b05"
 # ElevenLabs (Pınar sesi için Render Environment'tan okunur)
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "").strip()
+ELEVENLABS_MODEL_ID = os.getenv("ELEVENLABS_MODEL_ID", "eleven_multilingual_v2").strip()
 
 # Hızlı ve doğal Türkçe çeviri için Resmi Gemini API Ayarları
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
@@ -75,6 +77,28 @@ def _is_duplicate_tts(text: str) -> bool:
         return True
     _RECENT_TTS[key] = now
     return False
+
+
+def _naturalize_for_tts(text: str) -> str:
+    """Metni ElevenLabs'in daha insansı ve akıcı okuyacağı konuşma diline yaklaştırır."""
+    text = text.strip()
+    replacements = {
+        r"\bTL\b": "tele",
+        r"\bvb\.\b": "vesaire",
+        r"\bvs\.\b": "vesaire",
+        r"\börn\.\b": "örneğin",
+        r"\bdr\.\b": "doktor",
+        r"\bdk\.\b": "dakika",
+        r"\bsn\.\b": "saniye",
+    }
+    for pattern, repl in replacements.items():
+        text = re.sub(pattern, repl, text, flags=re.IGNORECASE)
+
+    # Doğal nefes ve duraksama aralıkları
+    text = re.sub(r"\s*,\s*", ", ", text)
+    text = re.sub(r"\s*;\s*", "... ", text)
+    text = re.sub(r"\s*-\s*", " — ", text)
+    return text
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -136,16 +160,18 @@ def _gemini_translate_sync(text: str) -> str:
 
     prompt = (
         "Sen bir Telegram sesli mesaj çevirmenisin. Aşağıdaki metni analiz et:\n"
-        "- Metin yabancı bir dildeyse (örneğin Çince, İngilizce vb.), Türkiye'de günlük hayatta "
-        "konuşulduğu gibi tamamen doğal, akıcı, devrik olmayan ve insan ağzından çıkmış gibi samimi bir Türkçe'ye çevir. "
-        "Asla kitabi, robotik veya kelime kelime çeviri yapma.\n"
-        "- Metin zaten Türkçe ise anlamını ve üslubunu koruyarak sesli okumaya uygun, akıcı şekilde bırak.\n"
+        "- Metin yabancı bir dildeyse (örneğin Çince, İngilizce vb.), Türkiye'de birinin "
+        "telefonda arkadaşına sesli mesaj atacağı gibi tamamen doğal, akıcı, devrik olmayan "
+        "ve samimi bir Türkçe'ye çevir. Asla kitabi, robotik veya kelime kelime çeviri yapma.\n"
+        "- Metin zaten Türkçe ise anlamını koruyarak sesli okumaya uygun, akıcı konuşma diline yaklaştır.\n"
+        "- Uzun cümlelerde doğal nefes/duraksama için uygun yerlere virgül veya '...' ekle.\n"
+        "- Kısaltmaları ve para birimlerini okunuşla yaz (örn. TL -> tele).\n"
         "- Sadece okunacak nihai Türkçe metni döndür. Açıklama, tırnak işareti veya ön ek yazma.\n\n"
         f"Metin:\n{text}"
     )
     payload = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.3},
+        "generationConfig": {"temperature": 0.35},
     }).encode("utf-8")
 
     headers = {
@@ -203,6 +229,7 @@ async def translate_to_target(text: str) -> str:
 
 
 def _elevenlabs_tts_sync(text: str, output_mp3: Path) -> Path:
+    ready_text = _naturalize_for_tts(text)
     url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
     headers = {
         "xi-api-key": ELEVENLABS_API_KEY,
@@ -210,11 +237,13 @@ def _elevenlabs_tts_sync(text: str, output_mp3: Path) -> Path:
         "Accept": "audio/mpeg",
     }
     payload = json.dumps({
-        "text": text,
-        "model_id": "eleven_v4",
+        "text": ready_text,
+        "model_id": ELEVENLABS_MODEL_ID,
         "voice_settings": {
-            "stability": 0.5,
-            "similarity_boost": 0.75,
+            "stability": 0.35,         # Düşük = daha doğal iniş-çıkış ve duygu
+            "similarity_boost": 0.75,  # Metalik tınıyı azaltır
+            "style": 0.35,             # Doğal vurgu ve canlılık
+            "use_speaker_boost": True,
         },
     }).encode("utf-8")
 
@@ -233,7 +262,7 @@ async def text_to_mp3(text: str, output_mp3: Path) -> Path:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, _elevenlabs_tts_sync, text, output_mp3)
 
-    communicate = edge_tts.Communicate(text, TTS_VOICE)
+    communicate = edge_tts.Communicate(_naturalize_for_tts(text), TTS_VOICE)
     await communicate.save(str(output_mp3))
     return output_mp3
 
@@ -579,7 +608,7 @@ async def main() -> None:
     logger.info(
         "Userbot aktif! Hesap: %s | Mod: %s | Gemini Modelleri: %s",
         username,
-        "ElevenLabs (Pınar)" if (ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID) else TTS_VOICE,
+        f"ElevenLabs ({ELEVENLABS_MODEL_ID})" if (ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID) else TTS_VOICE,
         ", ".join(GEMINI_MODELS),
     )
 
