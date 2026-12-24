@@ -38,7 +38,7 @@ SES_ISTEK_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-# Sohbet bazlı son gelen metin hafızası
+# Sohbet bazlı son metin hafızası
 son_metin: dict[int, str] = {}
 
 logging.basicConfig(
@@ -311,14 +311,15 @@ async def main() -> None:
         retry_delay=3,
     )
 
-    # 1) OTOMATİK SESLENDİRME: Gelen mesajda "sesli çeviri / ses kaydı / ses dosyası" istenirse
-    # bir önceki metni otomatik olarak kendi balonunda dalga formlu sesli mesaj olarak gönderir.
-    @client.on(events.NewMessage(incoming=True))
+    # 1) OTOMATİK SESLENDİRME (Hem gelen mesajlar hem senin Kayıtlı Mesajlar'a ilettiklerin için)
+    # "sesli çeviri / ses kaydı / ses dosyası" geçtiğinde bir önceki metni seslendirip
+    # her zaman kendi balonunda Kayıtlı Mesajlar ("me") kutuna gönderir.
+    @client.on(events.NewMessage())
     async def auto_tts_on_request(event: events.NewMessage.Event) -> None:
         if event.is_channel and not event.is_group:
             return
         metin = (event.raw_text or "").strip()
-        if not metin:
+        if not metin or metin.startswith("/voice"):
             return
 
         if SES_ISTEK_REGEX.search(metin):
@@ -347,12 +348,12 @@ async def main() -> None:
                     ]
 
                     await client.send_file(
-                        event.chat_id,
+                        "me",
                         str(ogg_file),
                         voice_note=True,
                         attributes=attributes,
                     )
-                    logger.info("Otomatik sesli mesaj gönderildi -> chat_id=%s", event.chat_id)
+                    logger.info("Otomatik sesli mesaj Kayıtlı Mesajlar'a gönderildi.")
             except Exception as exc:
                 logger.exception("Otomatik TTS hatası: %s", exc)
         else:
