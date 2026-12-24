@@ -144,7 +144,7 @@ def _gemini_translate_sync(text: str) -> str:
 
 
 def _google_translate_sync(text: str, target_lang: str = "tr") -> str:
-    """Gelen metni (Çince vb.) ücretsiz Google Translate ile Türkçe'ye çevirir."""
+    """Gelen metni ücretsiz Google Translate ile Türkçe'ye çevirir."""
     query = urllib.parse.urlencode({
         "client": "gtx",
         "sl": "auto",
@@ -167,8 +167,27 @@ def _google_translate_sync(text: str, target_lang: str = "tr") -> str:
     data = json.loads(raw)
     translated = "".join(part[0] for part in data[0] if part and part[0])
     if not translated.strip():
-        raise RuntimeError("Çeviri boş döndü.")
+        raise RuntimeError("Google çevirisi boş döndü.")
     return translated.strip()
+
+
+def _mymemory_translate_sync(text: str, target_lang: str = "tr") -> str:
+    """Google Translate 429 verirse yedek ücretsiz MyMemory API ile çevirir."""
+    # Kaynak dili kaba olarak algıla (Çince karakter varsa zh-CN)
+    has_chinese = any("\u4e00" <= ch <= "\u9fff" for ch in text)
+    source_lang = "zh-CN" if has_chinese else "autodetect"
+    query = urllib.parse.urlencode({
+        "q": text[:500],
+        "langpair": f"{source_lang}|{target_lang}",
+    })
+    url = f"https://api.mymemory.translated.net/get?{query}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    translated = (data.get("responseData") or {}).get("translatedText", "").strip()
+    if not translated:
+        raise RuntimeError("MyMemory çevirisi boş döndü.")
+    return translated
 
 
 def _translate_to_target_sync(text: str) -> str:
@@ -177,10 +196,16 @@ def _translate_to_target_sync(text: str) -> str:
         try:
             return _gemini_translate_sync(text)
         except Exception as exc:
-            logger.warning("Gemini çevirisi başarısız, Google Translate deneniyor: %s", exc)
+            logger.warning("Gemini çevirisi başarısız, yedek deneniyor: %s", exc)
 
-    # 2) Yoksa veya hata verdiyse Google Translate ile Türkçe'ye çevir (hata verirse gizlemez)
-    return _google_translate_sync(text, TARGET_LANG)
+    # 2) Google Translate dene
+    try:
+        return _google_translate_sync(text, TARGET_LANG)
+    except Exception as exc:
+        logger.warning("Google Translate başarısız (%s), MyMemory deneniyor.", exc)
+
+    # 3) Yedek: MyMemory API
+    return _mymemory_translate_sync(text, TARGET_LANG)
 
 
 async def translate_to_target(text: str) -> str:
@@ -436,7 +461,6 @@ async def main() -> None:
             return
 
         try:
-            # Çince veya başka bir dildeyse önce Türkçe'ye çevir (hata olursa gizlemeden bildir)
             seslendirilecek_metin = await translate_to_target(metin)
 
             with tempfile.TemporaryDirectory(prefix="tg_tts_") as tmp_dir:
@@ -564,7 +588,7 @@ async def main() -> None:
         "Userbot aktif! Hesap: %s | Mod: %s | Çeviri: %s",
         username,
         "ElevenLabs (Pınar)" if (ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID) else TTS_VOICE,
-        "Gemini (Doğal Türkçe)" if GEMINI_API_KEY else "Google Translate",
+        "Gemini (Doğal Türkçe)" if GEMINI_API_KEY else "Google Translate + MyMemory",
     )
 
     try:
