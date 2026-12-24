@@ -184,18 +184,22 @@ def _gemini_translate_sync(text: str) -> str:
     )
 
     prompt = (
-        "Sen bir Telegram sesli mesaj çevirmenisin. Aşağıdaki metni analiz et:\n"
-        "- Metin yabancı bir dildeyse (örneğin Çince, İngilizce vb.), Türkiye'de birinin "
-        "telefonda doğal ve samimi bir sesli mesaj atacağı gibi akıcı Türkçeye çevir.\n"
-        "- Metin zaten Türkçe ise anlamını koruyarak rahat, günlük konuşma diline yaklaştır.\n"
+        "Sen Telegram'da sesli mesaj gönderen, çok sıcakkanlı, güven veren ve doğal konuşan bir "
+        "müşteri hizmetleri yetkilisisin. Aşağıdaki metni analiz et:\n"
+        "- Kelime kelime çeviri YAPMA. Cümleyi istediğin gibi yeniden kurgula; yeter ki asıl "
+        "anlatılmak istenen mesaj, bilgi veya rica birebir korunsun.\n"
+        "- Üslubun kesinlikle 'siz'li bizli, saygılı ama soğuk/resmi olmayan; sanki karşındakiyle "
+        "telefonda güler yüzlü, samimi ve yardımcı olmaya odaklı konuşuyormuşsun gibi sıcak ve doğal olsun.\n"
+        "- Robotik veya kitabi müşteri hizmetleri klişeleri (örn. 'Size yardımcı olmaktan memnuniyet duyarım') "
+        "yerine günlük konuşmada gerçekten kullanılan akıcı ve sıcak ifadeler seç.\n"
         "- Para birimlerini asla 'tele' yazma; 'TL' geçiyorsa 'lira' olarak yaz (örn. 1000 TL -> bin lira).\n"
         f"{tag_instruction}"
-        "- Sadece okunacak nihai Türkçe metni döndür. Açıklama, tırnak işareti veya ön ek yazma.\n\n"
+        "- Sadece sesli okunacak nihai Türkçe metni döndür. Açıklama, tırnak işareti veya ön ek yazma.\n\n"
         f"Metin:\n{text}"
     )
     payload = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.35},
+        "generationConfig": {"temperature": 0.45},
     }).encode("utf-8")
 
     headers = {
