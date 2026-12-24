@@ -1,6 +1,7 @@
 import array
 import asyncio
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
 import logging
 import math
 import os
@@ -8,8 +9,8 @@ import shutil
 import sys
 import tempfile
 import threading
+import urllib.error
 import urllib.request
-import json
 from pathlib import Path
 from typing import Optional
 
@@ -104,7 +105,7 @@ def _elevenlabs_tts_sync(text: str, output_mp3: Path) -> Path:
     }
     payload = json.dumps({
         "text": text,
-        "model_id": "eleven_multilingual_v2",
+        "model_id": "eleven_v4",
         "voice_settings": {
             "stability": 0.5,
             "similarity_boost": 0.75,
@@ -112,8 +113,12 @@ def _elevenlabs_tts_sync(text: str, output_mp3: Path) -> Path:
     }).encode("utf-8")
 
     req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        output_mp3.write_bytes(resp.read())
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            output_mp3.write_bytes(resp.read())
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"ElevenLabs {e.code}: {err_body}")
     return output_mp3
 
 
