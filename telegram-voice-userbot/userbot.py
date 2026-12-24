@@ -1,5 +1,6 @@
 import array
 import asyncio
+import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import logging
@@ -58,6 +59,22 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("voice-userbot")
+
+# Kayıtlı Mesajlar'da çift tetiklemeyi önlemek için kısa süreli önbellek
+_RECENT_TTS: dict[str, float] = {}
+_RECENT_TTS_TTL = 60.0
+
+
+def _is_duplicate_tts(text: str) -> bool:
+    now = time.monotonic()
+    expired = [k for k, ts in _RECENT_TTS.items() if now - ts > _RECENT_TTS_TTL]
+    for k in expired:
+        _RECENT_TTS.pop(k, None)
+    key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    if key in _RECENT_TTS:
+        return True
+    _RECENT_TTS[key] = now
+    return False
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -142,34 +159,40 @@ def _gemini_translate_sync(text: str) -> str:
             "https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model}:generateContent?key={GEMINI_API_KEY}"
         )
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            headers=headers,
-            method="POST",
-        )
-        try:
-            logger.info("Gemini çeviri deneniyor -> %s", model)
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            result = (
-                data.get("candidates", [{}])[0]
-                .get("content", {})
-                .get("parts", [{}])[0]
-                .get("text", "")
-                .strip()
+        for attempt in range(2):
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                headers=headers,
+                method="POST",
             )
-            if result:
-                logger.info("Gemini çeviri başarılı -> %s", model)
-                return result.strip('"').strip("'")
-            last_err = f"Gemini ({model}) boş yanıt döndürdü."
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="ignore")
-            last_err = f"Gemini ({model}) {e.code}: {err_body[:200]}"
-            logger.warning("Model başarısız (%s), sıradakine geçiliyor: %s", model, last_err)
-        except Exception as exc:
-            last_err = f"Gemini ({model}) hatası: {exc}"
-            logger.warning("Model başarısız (%s), sıradakine geçiliyor: %s", model, last_err)
+            try:
+                logger.info("Gemini çeviri deneniyor -> %s (deneme %d)", model, attempt + 1)
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                result = (
+                    data.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                    .strip()
+                )
+                if result:
+                    logger.info("Gemini çeviri başarılı -> %s", model)
+                    return result.strip('"').strip("'")
+                last_err = f"Gemini ({model}) boş yanıt döndürdü."
+                break
+            except urllib.error.HTTPError as e:
+                err_body = e.read().decode("utf-8", errors="ignore")
+                last_err = f"Gemini ({model}) {e.code}: {err_body[:200]}"
+                logger.warning("Model başarısız (%s), tekrar deneniyor: %s", model, last_err)
+                if e.code not in (429, 500, 502, 503, 504):
+                    break
+                time.sleep(0.5)
+            except Exception as exc:
+                last_err = f"Gemini ({model}) hatası: {exc}"
+                logger.warning("Model başarısız (%s), tekrar deneniyor: %s", model, last_err)
+                time.sleep(0.5)
 
     raise RuntimeError(f"Tüm Gemini modelleri başarısız: {last_err}")
 
@@ -423,6 +446,10 @@ async def main() -> None:
 
         metin = (event.raw_text or "").strip()
         if not metin or metin.startswith("/voice") or metin.startswith("❌"):
+            return
+
+        if _is_duplicate_tts(metin):
+            logger.info("Yinelenen Kayıtlı Mesajlar metni atlandı.")
             return
 
         try:
