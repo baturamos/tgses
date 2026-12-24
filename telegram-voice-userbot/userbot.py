@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import logging
 import math
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -11,6 +12,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
+import edge_tts
 from telethon import TelegramClient, events
 from telethon.errors import (
     ChatWriteForbiddenError,
@@ -26,6 +28,18 @@ from telethon.tl.types import DocumentAttributeAudio
 
 API_ID = 38597481
 API_HASH = "0afc16958e2bbbe9ca0eae00fa198b05"
+
+# Türkçe doğal ses seçeneği (Erkek: tr-TR-AhmetNeural | Kadın: tr-TR-EmelNeural)
+TTS_VOICE = os.getenv("TTS_VOICE", "tr-TR-AhmetNeural")
+
+# Ses istendiğini anlayacak anahtar kelimeler
+SES_ISTEK_REGEX = re.compile(
+    r"(sesli\s*çeviri|ses\s*kaydı|ses\s*dosyası|sesli\s*at|sesli\s*anlat|sesle\s*anlat)",
+    re.IGNORECASE,
+)
+
+# Sohbet bazlı son gelen metin hafızası
+son_metin: dict[int, str] = {}
 
 logging.basicConfig(
     level=logging.INFO,
@@ -89,6 +103,13 @@ def _is_convertible_media(message) -> bool:
             return True
 
     return False
+
+
+async def text_to_mp3(text: str, output_mp3: Path) -> Path:
+    """Metni edge-tts ile doğal Türkçe MP3 ses dosyasına dönüştürür."""
+    communicate = edge_tts.Communicate(text, TTS_VOICE)
+    await communicate.save(str(output_mp3))
+    return output_mp3
 
 
 async def convert_to_ogg_opus(input_path: Path, output_path: Path) -> Path:
@@ -290,6 +311,54 @@ async def main() -> None:
         retry_delay=3,
     )
 
+    # 1) OTOMATİK SESLENDİRME: Gelen mesajda "sesli çeviri / ses kaydı / ses dosyası" istenirse
+    # bir önceki metni otomatik olarak kendi balonunda dalga formlu sesli mesaj olarak gönderir.
+    @client.on(events.NewMessage(incoming=True))
+    async def auto_tts_on_request(event: events.NewMessage.Event) -> None:
+        if event.is_channel and not event.is_group:
+            return
+        metin = (event.raw_text or "").strip()
+        if not metin:
+            return
+
+        if SES_ISTEK_REGEX.search(metin):
+            onceki_metin = son_metin.get(event.chat_id)
+            if not onceki_metin:
+                return
+
+            try:
+                with tempfile.TemporaryDirectory(prefix="tg_tts_") as tmp_dir:
+                    tmp_path = Path(tmp_dir)
+                    mp3_file = tmp_path / "tts.mp3"
+                    ogg_file = tmp_path / "voice.ogg"
+
+                    await text_to_mp3(onceki_metin, mp3_file)
+                    await convert_to_ogg_opus(mp3_file, ogg_file)
+
+                    duration = await _probe_duration(ogg_file)
+                    waveform = await _build_waveform(ogg_file)
+
+                    attributes = [
+                        DocumentAttributeAudio(
+                            duration=duration,
+                            voice=True,
+                            waveform=waveform,
+                        )
+                    ]
+
+                    await client.send_file(
+                        event.chat_id,
+                        str(ogg_file),
+                        voice_note=True,
+                        attributes=attributes,
+                    )
+                    logger.info("Otomatik sesli mesaj gönderildi -> chat_id=%s", event.chat_id)
+            except Exception as exc:
+                logger.exception("Otomatik TTS hatası: %s", exc)
+        else:
+            son_metin[event.chat_id] = metin
+
+    # 2) MANUEL /voice KOMUTU: Yanıtlanan ses/medya dosyasını iletildi etiketi olmadan gönderir.
     @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^/voice(?:\s+(.*))?$"))
     async def handle_voice_command(event: events.NewMessage.Event) -> None:
         raw_arg = (event.pattern_match.group(1) or "").strip()
