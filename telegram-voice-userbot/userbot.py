@@ -36,7 +36,13 @@ API_HASH = "0afc16958e2bbbe9ca0eae00fa198b05"
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "").strip()
 
-# Çeviri botu üslubu için Gemini API Key (Render Environment'tan okunur)
+# Çeviri için OpenRouter API Key (Sadece ücretsiz :free model kullanır, para çekmez)
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODEL = os.getenv(
+    "OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"
+).strip()
+
+# Yedek Gemini (geçerli AIzaSy... anahtar varsa)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
 # ElevenLabs girilmezse yedek ücretsiz ses (Kadın: tr-TR-EmelNeural)
@@ -103,12 +109,9 @@ def _is_convertible_media(message) -> bool:
     return False
 
 
-def _gemini_translate_sync(text: str) -> str:
-    """Çeviri botundaki aynı doğal, günlük konuşma üslubuyla Türkçe'ye çevirir."""
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}"
-    )
+def _openrouter_translate_sync(text: str) -> str:
+    """OpenRouter ücretsiz (:free) model ile doğal, günlük konuşma üslubunda Türkçe'ye çevirir."""
+    url = "https://openrouter.ai/api/v1/chat/completions"
     prompt = (
         "Sen bir Telegram sesli mesaj çevirmenisin. Aşağıdaki metni analiz et:\n"
         "- Metin yabancı bir dildeyse (örneğin Çince, İngilizce vb.), Türkiye'de günlük hayatta "
@@ -116,6 +119,48 @@ def _gemini_translate_sync(text: str) -> str:
         "Asla kitabi, robotik veya kelime kelime çeviri yapma.\n"
         "- Metin zaten Türkçe ise anlamını ve üslubunu koruyarak sesli okumaya uygun, akıcı şekilde bırak.\n"
         "- Sadece okunacak Türkçe metni döndür. Açıklama, tırnak işareti veya ön ek yazma.\n\n"
+        f"Metin:\n{text}"
+    )
+    payload = json.dumps({
+        "model": OPENROUTER_MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.4,
+    }).encode("utf-8")
+
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"OpenRouter {e.code}: {err_body}")
+
+    result = (
+        data.get("choices", [{}])[0]
+        .get("message", {})
+        .get("content", "")
+        .strip()
+    )
+    if not result:
+        raise RuntimeError("OpenRouter çevirisi boş döndü.")
+    return result
+
+
+def _gemini_translate_sync(text: str) -> str:
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}"
+    )
+    prompt = (
+        "Sen bir Telegram sesli mesaj çevirmenisin. Aşağıdaki metni analiz et:\n"
+        "- Metin yabancı bir dildeyse (örneğin Çince, İngilizce vb.), Türkiye'de günlük hayatta "
+        "konuşulduğu gibi tamamen doğal, akıcı ve insan ağzından çıkmış gibi samimi bir Türkçe'ye çevir.\n"
+        "- Metin zaten Türkçe ise olduğu gibi bırak.\n"
+        "- Sadece okunacak Türkçe metni döndür.\n\n"
         f"Metin:\n{text}"
     )
     payload = json.dumps({
@@ -144,7 +189,6 @@ def _gemini_translate_sync(text: str) -> str:
 
 
 def _google_translate_sync(text: str, target_lang: str = "tr") -> str:
-    """Gelen metni ücretsiz Google Translate ile Türkçe'ye çevirir."""
     query = urllib.parse.urlencode({
         "client": "gtx",
         "sl": "auto",
@@ -155,12 +199,7 @@ def _google_translate_sync(text: str, target_lang: str = "tr") -> str:
     url = f"https://translate.googleapis.com/translate_a/single?{query}"
     req = urllib.request.Request(
         url,
-        headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            )
-        },
+        headers={"User-Agent": "Mozilla/5.0"},
     )
     with urllib.request.urlopen(req, timeout=20) as resp:
         raw = resp.read().decode("utf-8")
@@ -171,41 +210,24 @@ def _google_translate_sync(text: str, target_lang: str = "tr") -> str:
     return translated.strip()
 
 
-def _mymemory_translate_sync(text: str, target_lang: str = "tr") -> str:
-    """Google Translate 429 verirse yedek ücretsiz MyMemory API ile çevirir."""
-    # Kaynak dili kaba olarak algıla (Çince karakter varsa zh-CN)
-    has_chinese = any("\u4e00" <= ch <= "\u9fff" for ch in text)
-    source_lang = "zh-CN" if has_chinese else "autodetect"
-    query = urllib.parse.urlencode({
-        "q": text[:500],
-        "langpair": f"{source_lang}|{target_lang}",
-    })
-    url = f"https://api.mymemory.translated.net/get?{query}"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    translated = (data.get("responseData") or {}).get("translatedText", "").strip()
-    if not translated:
-        raise RuntimeError("MyMemory çevirisi boş döndü.")
-    return translated
-
-
 def _translate_to_target_sync(text: str) -> str:
-    # 1) Gemini API anahtarı varsa önce doğal/samimi Türkçe çeviri dene
-    if GEMINI_API_KEY:
+    # 1) OpenRouter ücretsiz model (en güvenilir, 429 vermez)
+    if OPENROUTER_API_KEY:
+        try:
+            return _openrouter_translate_sync(text)
+        except Exception as exc:
+            logger.warning("OpenRouter çevirisi başarısız: %s", exc)
+            raise
+
+    # 2) Yedek: Gemini API
+    if GEMINI_API_KEY and GEMINI_API_KEY.startswith("AIza"):
         try:
             return _gemini_translate_sync(text)
         except Exception as exc:
-            logger.warning("Gemini çevirisi başarısız, yedek deneniyor: %s", exc)
+            logger.warning("Gemini çevirisi başarısız: %s", exc)
 
-    # 2) Google Translate dene
-    try:
-        return _google_translate_sync(text, TARGET_LANG)
-    except Exception as exc:
-        logger.warning("Google Translate başarısız (%s), MyMemory deneniyor.", exc)
-
-    # 3) Yedek: MyMemory API
-    return _mymemory_translate_sync(text, TARGET_LANG)
+    # 3) Son yedek: Google Translate
+    return _google_translate_sync(text, TARGET_LANG)
 
 
 async def translate_to_target(text: str) -> str:
@@ -240,7 +262,6 @@ def _elevenlabs_tts_sync(text: str, output_mp3: Path) -> Path:
 
 
 async def text_to_mp3(text: str, output_mp3: Path) -> Path:
-    """ElevenLabs anahtarları varsa Pınar sesini, yoksa edge-tts EmelNeural kullanır."""
     if ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, _elevenlabs_tts_sync, text, output_mp3)
@@ -588,7 +609,7 @@ async def main() -> None:
         "Userbot aktif! Hesap: %s | Mod: %s | Çeviri: %s",
         username,
         "ElevenLabs (Pınar)" if (ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID) else TTS_VOICE,
-        "Gemini (Doğal Türkçe)" if GEMINI_API_KEY else "Google Translate + MyMemory",
+        f"OpenRouter ({OPENROUTER_MODEL})" if OPENROUTER_API_KEY else "Google Translate",
     )
 
     try:
