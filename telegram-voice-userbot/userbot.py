@@ -40,10 +40,10 @@ ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "").strip()
 ELEVENLABS_MODEL_ID = os.getenv("ELEVENLABS_MODEL_ID", "eleven_multilingual_v2").strip()
 
-# İsteğe bağlı Render Env ile hız/doğallık ayarı
-ELEVENLABS_SPEED = float(os.getenv("ELEVENLABS_SPEED", "0.88"))
-ELEVENLABS_STABILITY = float(os.getenv("ELEVENLABS_STABILITY", "0.25"))
-ELEVENLABS_STYLE = float(os.getenv("ELEVENLABS_STYLE", "0.50"))
+# İsteğe bağlı Render Env ile hız/doğallık ayarı (dengeli insansı değerler)
+ELEVENLABS_SPEED = float(os.getenv("ELEVENLABS_SPEED", "0.94"))
+ELEVENLABS_STABILITY = float(os.getenv("ELEVENLABS_STABILITY", "0.40"))
+ELEVENLABS_STYLE = float(os.getenv("ELEVENLABS_STYLE", "0.20"))
 
 # Hızlı ve doğal Türkçe çeviri için Resmi Gemini API Ayarları
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
@@ -82,7 +82,7 @@ def _is_duplicate_tts(text: str) -> bool:
 
 
 def _naturalize_for_tts(text: str) -> str:
-    """Metni yavaş, nefes alan ve insansı bir konuşma ritmine sokar."""
+    """Metne zorlama üç nokta koymadan, ElevenLabs'in anladığı doğal nefes/bekleme etiketleri ekler."""
     text = text.strip()
     replacements = {
         r"\bTL\b": "tele",
@@ -96,11 +96,12 @@ def _naturalize_for_tts(text: str) -> str:
     for pattern, repl in replacements.items():
         text = re.sub(pattern, repl, text, flags=re.IGNORECASE)
 
-    # Doğal duraksama ve nefes payları
-    text = re.sub(r"\s*;\s*", "... ", text)
-    text = re.sub(r"\s*,\s*", ", ", text)
-    text = re.sub(r"\.\s+", "... ", text)
-    text = re.sub(r"\s*-\s*", " — ", text)
+    # Fazla üç noktaları temizle
+    text = re.sub(r"\.{3,}", ".", text)
+    # Cümle sonlarına kısa ve doğal bir nefes arası ekle
+    text = re.sub(r"\.\s+", '. <break time="0.45s" /> ', text)
+    text = re.sub(r"\?\s+", '? <break time="0.5s" /> ', text)
+    text = re.sub(r"!\s+", '! <break time="0.4s" /> ', text)
     return text
 
 
@@ -164,18 +165,16 @@ def _gemini_translate_sync(text: str) -> str:
     prompt = (
         "Sen bir Telegram sesli mesaj çevirmenisin. Aşağıdaki metni analiz et:\n"
         "- Metin yabancı bir dildeyse (örneğin Çince, İngilizce vb.), Türkiye'de birinin "
-        "telefonda sakin, acele etmeden, samimi ve tamamen doğal bir sesli mesaj atacağı "
-        "şekilde akıcı Türkçeye çevir. Asla kitabi, robotik veya kelime kelime çeviri yapma.\n"
-        "- Metin zaten Türkçe ise anlamını koruyarak rahat, sıcak ve konuşma diline uygun hale getir.\n"
-        "- Aceleyle okunmaması için cümleleri kısa tut; nefes ve düşünme payı olması için uygun yerlere "
-        "virgül veya '...' ekle.\n"
+        "telefonda doğal ve samimi bir sesli mesaj atacağı gibi akıcı Türkçeye çevir.\n"
+        "- Metin zaten Türkçe ise anlamını koruyarak rahat, günlük konuşma diline yaklaştır.\n"
+        "- Üç nokta (...) veya tire (—) ekleme; sadece normal noktalama (nokta, virgül, soru işareti) kullan.\n"
         "- Kısaltmaları ve para birimlerini okunuşla yaz (örn. TL -> tele).\n"
         "- Sadece okunacak nihai Türkçe metni döndür. Açıklama, tırnak işareti veya ön ek yazma.\n\n"
         f"Metin:\n{text}"
     )
     payload = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.4},
+        "generationConfig": {"temperature": 0.35},
     }).encode("utf-8")
 
     headers = {
@@ -245,7 +244,7 @@ def _elevenlabs_tts_sync(text: str, output_mp3: Path) -> Path:
         "model_id": ELEVENLABS_MODEL_ID,
         "voice_settings": {
             "stability": ELEVENLABS_STABILITY,
-            "similarity_boost": 0.75,
+            "similarity_boost": 0.78,
             "style": ELEVENLABS_STYLE,
             "use_speaker_boost": True,
             "speed": ELEVENLABS_SPEED,
@@ -267,7 +266,9 @@ async def text_to_mp3(text: str, output_mp3: Path) -> Path:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, _elevenlabs_tts_sync, text, output_mp3)
 
-    communicate = edge_tts.Communicate(_naturalize_for_tts(text), TTS_VOICE, rate="-12%")
+    # edge-tts SSML <break> etiketini ham okumasın diye temizle
+    clean_text = re.sub(r"<break[^>]*/>", "", _naturalize_for_tts(text))
+    communicate = edge_tts.Communicate(clean_text, TTS_VOICE, rate="-6%")
     await communicate.save(str(output_mp3))
     return output_mp3
 
