@@ -40,18 +40,21 @@ ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "").strip()
 ELEVENLABS_MODEL_ID = os.getenv("ELEVENLABS_MODEL_ID", "eleven_multilingual_v2").strip()
 
+# İsteğe bağlı Render Env ile hız/doğallık ayarı
+ELEVENLABS_SPEED = float(os.getenv("ELEVENLABS_SPEED", "0.88"))
+ELEVENLABS_STABILITY = float(os.getenv("ELEVENLABS_STABILITY", "0.25"))
+ELEVENLABS_STYLE = float(os.getenv("ELEVENLABS_STYLE", "0.50"))
+
 # Hızlı ve doğal Türkçe çeviri için Resmi Gemini API Ayarları
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 
-# Önce en hızlı/sakin model, 503/hata verirse yedek model
 GEMINI_MODELS = list(dict.fromkeys([
     "gemini-3.5-flash-lite",
     GEMINI_MODEL,
     "gemini-3.8-flash",
 ]))
 
-# ElevenLabs girilmezse yedek ücretsiz ses
 TTS_VOICE = os.getenv("TTS_VOICE", "tr-TR-EmelNeural")
 TARGET_LANG = os.getenv("TARGET_LANG", "tr").strip()
 
@@ -62,7 +65,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("voice-userbot")
 
-# Kayıtlı Mesajlar'da çift tetiklemeyi önlemek için kısa süreli önbellek
 _RECENT_TTS: dict[str, float] = {}
 _RECENT_TTS_TTL = 60.0
 
@@ -80,7 +82,7 @@ def _is_duplicate_tts(text: str) -> bool:
 
 
 def _naturalize_for_tts(text: str) -> str:
-    """Metni ElevenLabs'in daha insansı ve akıcı okuyacağı konuşma diline yaklaştırır."""
+    """Metni yavaş, nefes alan ve insansı bir konuşma ritmine sokar."""
     text = text.strip()
     replacements = {
         r"\bTL\b": "tele",
@@ -94,9 +96,10 @@ def _naturalize_for_tts(text: str) -> str:
     for pattern, repl in replacements.items():
         text = re.sub(pattern, repl, text, flags=re.IGNORECASE)
 
-    # Doğal nefes ve duraksama aralıkları
-    text = re.sub(r"\s*,\s*", ", ", text)
+    # Doğal duraksama ve nefes payları
     text = re.sub(r"\s*;\s*", "... ", text)
+    text = re.sub(r"\s*,\s*", ", ", text)
+    text = re.sub(r"\.\s+", "... ", text)
     text = re.sub(r"\s*-\s*", " — ", text)
     return text
 
@@ -161,17 +164,18 @@ def _gemini_translate_sync(text: str) -> str:
     prompt = (
         "Sen bir Telegram sesli mesaj çevirmenisin. Aşağıdaki metni analiz et:\n"
         "- Metin yabancı bir dildeyse (örneğin Çince, İngilizce vb.), Türkiye'de birinin "
-        "telefonda arkadaşına sesli mesaj atacağı gibi tamamen doğal, akıcı, devrik olmayan "
-        "ve samimi bir Türkçe'ye çevir. Asla kitabi, robotik veya kelime kelime çeviri yapma.\n"
-        "- Metin zaten Türkçe ise anlamını koruyarak sesli okumaya uygun, akıcı konuşma diline yaklaştır.\n"
-        "- Uzun cümlelerde doğal nefes/duraksama için uygun yerlere virgül veya '...' ekle.\n"
+        "telefonda sakin, acele etmeden, samimi ve tamamen doğal bir sesli mesaj atacağı "
+        "şekilde akıcı Türkçeye çevir. Asla kitabi, robotik veya kelime kelime çeviri yapma.\n"
+        "- Metin zaten Türkçe ise anlamını koruyarak rahat, sıcak ve konuşma diline uygun hale getir.\n"
+        "- Aceleyle okunmaması için cümleleri kısa tut; nefes ve düşünme payı olması için uygun yerlere "
+        "virgül veya '...' ekle.\n"
         "- Kısaltmaları ve para birimlerini okunuşla yaz (örn. TL -> tele).\n"
         "- Sadece okunacak nihai Türkçe metni döndür. Açıklama, tırnak işareti veya ön ek yazma.\n\n"
         f"Metin:\n{text}"
     )
     payload = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.35},
+        "generationConfig": {"temperature": 0.4},
     }).encode("utf-8")
 
     headers = {
@@ -240,10 +244,11 @@ def _elevenlabs_tts_sync(text: str, output_mp3: Path) -> Path:
         "text": ready_text,
         "model_id": ELEVENLABS_MODEL_ID,
         "voice_settings": {
-            "stability": 0.35,         # Düşük = daha doğal iniş-çıkış ve duygu
-            "similarity_boost": 0.75,  # Metalik tınıyı azaltır
-            "style": 0.35,             # Doğal vurgu ve canlılık
+            "stability": ELEVENLABS_STABILITY,
+            "similarity_boost": 0.75,
+            "style": ELEVENLABS_STYLE,
             "use_speaker_boost": True,
+            "speed": ELEVENLABS_SPEED,
         },
     }).encode("utf-8")
 
@@ -262,7 +267,7 @@ async def text_to_mp3(text: str, output_mp3: Path) -> Path:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, _elevenlabs_tts_sync, text, output_mp3)
 
-    communicate = edge_tts.Communicate(_naturalize_for_tts(text), TTS_VOICE)
+    communicate = edge_tts.Communicate(_naturalize_for_tts(text), TTS_VOICE, rate="-12%")
     await communicate.save(str(output_mp3))
     return output_mp3
 
@@ -606,9 +611,12 @@ async def main() -> None:
             await _report_error(event, f"Beklenmeyen hata: {exc}")
 
     logger.info(
-        "Userbot aktif! Hesap: %s | Mod: %s | Gemini Modelleri: %s",
+        "Userbot aktif! Hesap: %s | Mod: %s (speed=%.2f, stability=%.2f, style=%.2f) | Gemini Modelleri: %s",
         username,
         f"ElevenLabs ({ELEVENLABS_MODEL_ID})" if (ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID) else TTS_VOICE,
+        ELEVENLABS_SPEED,
+        ELEVENLABS_STABILITY,
+        ELEVENLABS_STYLE,
         ", ".join(GEMINI_MODELS),
     )
 
