@@ -40,10 +40,10 @@ ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "").strip()
 ELEVENLABS_MODEL_ID = os.getenv("ELEVENLABS_MODEL_ID", "eleven_v3").strip()
 
-# İsteğe bağlı Render Env ile hız/doğallık ayarı
-ELEVENLABS_SPEED = float(os.getenv("ELEVENLABS_SPEED", "0.90"))
-ELEVENLABS_STABILITY = float(os.getenv("ELEVENLABS_STABILITY", "0.45"))
-ELEVENLABS_STYLE = float(os.getenv("ELEVENLABS_STYLE", "0.15"))
+# İnsani dalgalanma ve doğallık ayarları (Render Env'den değiştirilebilir)
+ELEVENLABS_SPEED = float(os.getenv("ELEVENLABS_SPEED", "0.94"))
+ELEVENLABS_STABILITY = float(os.getenv("ELEVENLABS_STABILITY", "0.32"))
+ELEVENLABS_STYLE = float(os.getenv("ELEVENLABS_STYLE", "0.35"))
 ELEVENLABS_AUTO_TAGS = os.getenv("ELEVENLABS_AUTO_TAGS", "true").strip().lower() in ("1", "true", "yes", "on")
 
 # Hızlı ve doğal Türkçe çeviri için Resmi Gemini API Ayarları
@@ -178,7 +178,7 @@ def _gemini_translate_sync(text: str) -> str:
     use_tags = _is_tag_capable_model(ELEVENLABS_MODEL_ID) and ELEVENLABS_AUTO_TAGS
     tag_instruction = (
         "- ElevenLabs v3/v4 ses efektleri için cümle içinde gerçekten doğal duran 1-2 yere "
-        "ölçülü şekilde [short pause], [sighs], [softly] veya [chuckles] gibi İngilizce köşeli parantez etiketleri ekleyebilirsin. Abartma.\n"
+        "ölçülü şekilde [short pause], [sighs], [softly] veya [chuckles] gibi İngilizce köşeli parantez etiketleri ekle. Abartma.\n"
         if use_tags
         else "- Köşeli parantez ([...]) etiketi ekleme; sadece normal noktalama kullan.\n"
     )
@@ -190,6 +190,8 @@ def _gemini_translate_sync(text: str) -> str:
         "anlatılmak istenen mesaj, bilgi veya rica birebir korunsun.\n"
         "- Üslubun kesinlikle 'siz'li bizli, saygılı ama soğuk/resmi olmayan; sanki karşındakiyle "
         "telefonda güler yüzlü, samimi ve yardımcı olmaya odaklı konuşuyormuşsun gibi sıcak ve doğal olsun.\n"
+        "- Spiker gibi kusursuz okunmasın; bir insan telefonda konuşurken araya bazen doğal duraksamalar, "
+        "'yani', 'şey', 'bakın', 'ee' gibi hafif ve abartısız geçişler ekleyebilirsin.\n"
         "- Robotik veya kitabi müşteri hizmetleri klişeleri (örn. 'Size yardımcı olmaktan memnuniyet duyarım') "
         "yerine günlük konuşmada gerçekten kullanılan akıcı ve sıcak ifadeler seç.\n"
         "- Para birimlerini asla 'tele' yazma; 'TL' geçiyorsa 'lira' olarak yaz (örn. 1000 TL -> bin lira).\n"
@@ -269,9 +271,9 @@ def _elevenlabs_tts_sync(text: str, output_mp3: Path) -> Path:
         "model_id": ELEVENLABS_MODEL_ID,
         "voice_settings": {
             "stability": ELEVENLABS_STABILITY,
-            "similarity_boost": 0.78,
+            "similarity_boost": 0.72,
             "style": ELEVENLABS_STYLE,
-            "use_speaker_boost": True,
+            "use_speaker_boost": False,  # Stüdyo/spiker netliğini kırar
             "speed": ELEVENLABS_SPEED,
         },
     }).encode("utf-8")
@@ -292,22 +294,32 @@ async def text_to_mp3(text: str, output_mp3: Path) -> Path:
         return await loop.run_in_executor(None, _elevenlabs_tts_sync, text, output_mp3)
 
     clean_text = re.sub(r"<break[^>]*/>|\[[^\]]+\]", "", _naturalize_for_tts(text))
-    communicate = edge_tts.Communicate(clean_text, TTS_VOICE, rate="-8%")
+    communicate = edge_tts.Communicate(clean_text, TTS_VOICE, rate="-6%")
     await communicate.save(str(output_mp3))
     return output_mp3
 
 
 async def convert_to_ogg_opus(input_path: Path, output_path: Path) -> Path:
+    # Stüdyo netliğini kırıp gerçek telefon/Telegram mikrofonu hissi veren filtre
+    audio_filter = (
+        "highpass=f=120,"
+        "lowpass=f=6800,"
+        "acompressor=threshold=-18dB:ratio=3:attack=15:release=120,"
+        "volume=1.05"
+    )
+
     cmd = [
         "ffmpeg",
         "-y",
         "-i",
         str(input_path),
         "-vn",
+        "-af",
+        audio_filter,
         "-c:a",
         "libopus",
         "-b:a",
-        "48k",
+        "32k",
         "-vbr",
         "on",
         "-application",
