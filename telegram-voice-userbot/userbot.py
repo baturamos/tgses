@@ -40,10 +40,10 @@ ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "").strip()
 ELEVENLABS_MODEL_ID = os.getenv("ELEVENLABS_MODEL_ID", "eleven_v3").strip()
 
-# İnsani dalgalanma ve doğallık ayarları (Render Env'den değiştirilebilir)
-ELEVENLABS_SPEED = float(os.getenv("ELEVENLABS_SPEED", "0.94"))
-ELEVENLABS_STABILITY = float(os.getenv("ELEVENLABS_STABILITY", "0.32"))
-ELEVENLABS_STYLE = float(os.getenv("ELEVENLABS_STYLE", "0.35"))
+# İnsani dalgalanma, duraksama ve doğallık ayarları (Render Env'den değiştirilebilir)
+ELEVENLABS_SPEED = float(os.getenv("ELEVENLABS_SPEED", "0.95"))
+ELEVENLABS_STABILITY = float(os.getenv("ELEVENLABS_STABILITY", "0.28"))
+ELEVENLABS_STYLE = float(os.getenv("ELEVENLABS_STYLE", "0.30"))
 ELEVENLABS_AUTO_TAGS = os.getenv("ELEVENLABS_AUTO_TAGS", "true").strip().lower() in ("1", "true", "yes", "on")
 
 # Hızlı ve doğal Türkçe çeviri için Resmi Gemini API Ayarları
@@ -88,7 +88,7 @@ def _is_duplicate_tts(text: str) -> bool:
 
 
 def _naturalize_for_tts(text: str) -> str:
-    """Metni ElevenLabs modeline göre doğal okuma ve doğru para birimi telaffuzuna hazırlar."""
+    """Metni ElevenLabs modeline göre doğal okuma, duraksama ve doğru para birimi telaffuzuna hazırlar."""
     text = text.strip()
     replacements = {
         r"\bTL\b": "lira",
@@ -102,11 +102,11 @@ def _naturalize_for_tts(text: str) -> str:
     for pattern, repl in replacements.items():
         text = re.sub(pattern, repl, text, flags=re.IGNORECASE)
 
-    # Fazla üç noktaları temizle
-    text = re.sub(r"\.{3,}", ".", text)
+    # Fazla uzatmaları teke indir ama doğal duraksama (...) kalsın
+    text = re.sub(r"\.{4,}", "...", text)
 
     if _is_tag_capable_model(ELEVENLABS_MODEL_ID) and ELEVENLABS_AUTO_TAGS:
-        # v3 / v4 modellerde köşeli parantez auto-tag'leri korunur
+        # v3 / v4 modellerde köşeli parantez auto-tag'leri ve (...) korunur
         text = re.sub(r"\s+", " ", text).strip()
         return text
 
@@ -177,23 +177,23 @@ def _gemini_translate_sync(text: str) -> str:
 
     use_tags = _is_tag_capable_model(ELEVENLABS_MODEL_ID) and ELEVENLABS_AUTO_TAGS
     tag_instruction = (
-        "- ElevenLabs v3/v4 ses efektleri için cümle içinde gerçekten doğal duran 1-2 yere "
-        "ölçülü şekilde [short pause], [sighs], [softly] veya [chuckles] gibi İngilizce köşeli parantez etiketleri ekle. Abartma.\n"
+        "- ElevenLabs v3/v4 için cümle aralarına ve düşünme anlarına doğal olacak şekilde "
+        "2-3 tane [short pause] ekle. Gerekiyorsa çok hafif bir [sighs] veya [exhales] kullanabilirsin.\n"
         if use_tags
-        else "- Köşeli parantez ([...]) etiketi ekleme; sadece normal noktalama kullan.\n"
+        else "- Köşeli parantez ([...]) etiketi ekleme; duraksamaları virgül ve '...' ile sağla.\n"
     )
 
     prompt = (
-        "Sen Telegram'da sesli mesaj gönderen, çok sıcakkanlı, güven veren ve doğal konuşan bir "
+        "Sen Telegram'da sesli mesaj gönderen, çok doğal, sıcakkanlı ve güven veren bir "
         "müşteri hizmetleri yetkilisisin. Aşağıdaki metni analiz et:\n"
         "- Kelime kelime çeviri YAPMA. Cümleyi istediğin gibi yeniden kurgula; yeter ki asıl "
         "anlatılmak istenen mesaj, bilgi veya rica birebir korunsun.\n"
-        "- Üslubun kesinlikle 'siz'li bizli, saygılı ama soğuk/resmi olmayan; sanki karşındakiyle "
-        "telefonda güler yüzlü, samimi ve yardımcı olmaya odaklı konuşuyormuşsun gibi sıcak ve doğal olsun.\n"
-        "- Spiker gibi kusursuz okunmasın; bir insan telefonda konuşurken araya bazen doğal duraksamalar, "
-        "'yani', 'şey', 'bakın', 'ee' gibi hafif ve abartısız geçişler ekleyebilirsin.\n"
-        "- Robotik veya kitabi müşteri hizmetleri klişeleri (örn. 'Size yardımcı olmaktan memnuniyet duyarım') "
-        "yerine günlük konuşmada gerçekten kullanılan akıcı ve sıcak ifadeler seç.\n"
+        "- Kesinlikle 'sen' (sana, hatırlıyorsun, merak etme) KULLANMA; her zaman 'siz' "
+        "(size, hatırlıyorsunuz, merak etmeyin) diliyle konuş.\n"
+        "- Düz, pürüzsüz ve tek nefeste okunan prompter cümleleri KURMA.\n"
+        "- Gerçek bir insan telefonda düşünerek konuşuyormuş gibi cümleleri doğal yerlerden böl. "
+        "Araya bazen hafif 'ee', 'yani', 'nasıl desem', 'şöyle ki' veya ufak bir kelime tekrarı/düzeltme kat.\n"
+        "- Ama abartma; güler yüzlü, samimi ve profesyonel bir müşteri hizmetleri tonunu koru.\n"
         "- Para birimlerini asla 'tele' yazma; 'TL' geçiyorsa 'lira' olarak yaz (örn. 1000 TL -> bin lira).\n"
         f"{tag_instruction}"
         "- Sadece sesli okunacak nihai Türkçe metni döndür. Açıklama, tırnak işareti veya ön ek yazma.\n\n"
@@ -294,7 +294,7 @@ async def text_to_mp3(text: str, output_mp3: Path) -> Path:
         return await loop.run_in_executor(None, _elevenlabs_tts_sync, text, output_mp3)
 
     clean_text = re.sub(r"<break[^>]*/>|\[[^\]]+\]", "", _naturalize_for_tts(text))
-    communicate = edge_tts.Communicate(clean_text, TTS_VOICE, rate="-6%")
+    communicate = edge_tts.Communicate(clean_text, TTS_VOICE, rate="-5%")
     await communicate.save(str(output_mp3))
     return output_mp3
 
